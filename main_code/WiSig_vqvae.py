@@ -3,7 +3,6 @@
 
 import os
 import numpy as np
-import matplotlib.pyplot as plt
 from collections import Counter, OrderedDict
 
 import torch
@@ -32,6 +31,8 @@ def print_class_counts(y, name: str):
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEIGHTS_DIR = os.environ.get("RFFI_WEIGHTS_DIR", os.path.join(_REPO_ROOT, "weights"))
 DATASET_DIR = os.environ.get("RFFI_WISIG_DATA", os.path.join(_REPO_ROOT, "data", "wifi_dataset"))
+# Output dir of train_wisig_backbone.py (stages 1-3); this script is stage 4.
+WISIG_TRAIN_OUT = os.environ.get("RFFI_WISIG_TRAIN_OUT", os.path.join(_REPO_ROOT, "wisig_training"))
 
 CONFIG = {
     # dataset
@@ -79,9 +80,10 @@ CONFIG = {
     # io
     "weights_dir": WEIGHTS_DIR,
 
-    # Warm start off by default: this script is the from-scratch backbone trainer.
-    "load_pretrained": False,
-    "pretrained_path": os.path.join(WEIGHTS_DIR, "backbone_warm_start.pth"),
+    # Stage 4 warm-starts from stages 1-3 (run train_wisig_backbone.py first): encoder, HCF
+    # branch and classifier from the SupCon + classifier stages, codebook from LBG (K=256).
+    "load_pretrained": True,
+    "pretrained_path": os.path.join(WISIG_TRAIN_OUT, "wisig_backbone_quantK256.pth"),
     "load_encoder": True,
     "load_quantizer": True,      # only if use_quantizer=True in this run
     "load_classifier": True,
@@ -951,15 +953,6 @@ def main():
 
         del model
         torch.cuda.empty_cache()
-
-    plt.figure()
-    plt.plot(cfg["ntx_list"], results, marker="o")
-    plt.plot(cfg["ntx_list"], 1 / np.array(cfg["ntx_list"]), "--")
-    plt.xlabel("Number of Tx")
-    plt.ylabel("Accuracy")
-    plt.legend(["Result", "Random"])
-    plt.grid(True)
-    plt.show()
 
     print("ntx_list:", cfg["ntx_list"])
     print("results :", results)

@@ -8,7 +8,6 @@ import os
 from datetime import datetime
 
 from torch.utils.data import DataLoader, TensorDataset, random_split
-import matplotlib.pyplot as plt
 import math
 from dataset_preparation import LoadDataset, awgn, ChannelIndSpectrogram
 

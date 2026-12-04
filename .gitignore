@@ -20,3 +20,7 @@ data/
 
 # full_benchmark.py results (RFFI_BENCH_RESULTS default)
 benchmark_results/
+
+# Trainer outputs (train_lora_backbone.py / train_wisig_backbone.py defaults)
+lora_training/
+wisig_training/

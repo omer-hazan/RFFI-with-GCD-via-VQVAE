@@ -1,6 +1,5 @@
 import numpy as np
 import os
-import matplotlib.pyplot as plt
 
 # Vendored into main_code/ for this release.
 from dataset_preparation import LoadDataset, awgn
@@ -48,69 +47,3 @@ def compute_rf_features(signal, sampling_rate=1e6):
     LO_leakage = np.abs(np.mean(signal))  # Mean of the complex samples
 
     return amp_imbalance, phase_imbalance, CFO, LO_leakage
-
-
-def process_and_plot_histograms(data, labels, output_dir="rf_feature_histograms"):
-    """
-    Compute RF parameters for all signals, create histograms, and save them in labeled folders.
-    Args:
-        data (np.array): IQ data of shape (30000, 8192)
-        labels (np.array): Label array of shape (30000,)
-        output_dir (str): Directory to save histograms
-    """
-    # Flatten labels if necessary
-    labels = process_labels(labels)
-
-    unique_labels = np.unique(labels)
-
-    # Dictionary to store results per label
-    rf_features = {label: {"amp_imbalance": [], "phase_imbalance": [], "CFO": [], "LO_leakage": []} for label in
-                   unique_labels}
-
-    # Compute RF parameters for each signal
-    for i, signal in enumerate(data):
-        amp_imb, phase_imb, CFO, LO_leak = compute_rf_features(signal)
-        label = labels[i]
-        rf_features[label]["amp_imbalance"].append(amp_imb)
-        rf_features[label]["phase_imbalance"].append(phase_imb)
-        rf_features[label]["CFO"].append(CFO)
-        rf_features[label]["LO_leakage"].append(LO_leak)
-
-    # Define folders for each parameter
-    param_folders = ["amp_imbalance", "phase_imbalance", "CFO", "LO_leakage"]
-    for folder in param_folders:
-        os.makedirs(os.path.join(output_dir, folder), exist_ok=True)
-
-    # Create histograms for each parameter and save in the respective folder
-    for feature in param_folders:
-        for label in unique_labels:
-            plt.figure(figsize=(8, 6))
-            plt.hist(rf_features[label][feature], bins=50, alpha=0.75, edgecolor="black")
-            plt.xlabel(feature.replace("_", " ").title())
-            plt.ylabel("Number of Signals")
-            plt.title(f"{feature.replace('_', ' ').title()} Histogram for Device {label}")
-            plt.grid(True)
-
-            # Save the histogram with label name
-            filename = f"{feature}_Device_{label}.png"
-            plt.savefig(os.path.join(output_dir, feature, filename))
-            plt.close()
-
-    print(f"Histograms saved in {output_dir}/")
-
-
-if __name__ == "__main__":
-    file_path_in = 'C:/Users/omer1/Desktop/studies/thesis/LoRa_RFFI_dataset/dataset/Train/dataset_training_aug.h5'
-    dev_range = range(0, 30)
-    pkt_range = range(0, 1000)
-    LoadDatasetObj = LoadDataset()
-    data_train, label_train = LoadDatasetObj.load_iq_samples(file_path=file_path_in,
-                                                             dev_range=dev_range,
-                                                             pkt_range=pkt_range)
-
-
-
-    # Add noise to increase system robustness
-    data_train = awgn(data_train, range(20, 80))
-    process_and_plot_histograms(data_train, label_train, output_dir="C:/Users/omer1/Desktop/studies/thesis"
-                                                                    "/hand_crafted_features/histograms")

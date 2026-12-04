@@ -47,7 +47,6 @@ import re
 import json
 import math
 import numpy as np
-import matplotlib.pyplot as plt
 from collections import Counter
 
 import torch
@@ -857,18 +856,6 @@ def osr_confusion_and_acc(y_true_unknown: np.ndarray, y_pred_unknown: np.ndarray
 
     acc = float(np.mean(y_true_unknown == y_pred_unknown)) if y_true_unknown.size else float("nan")
     return {"TP": TP, "TN": TN, "FP": FP, "FN": FN, "acc": acc}
-
-def save_roc_plot(fpr, tpr, auc_val, path, title):
-    plt.figure()
-    plt.plot(fpr, tpr)
-    plt.plot([0, 1], [0, 1], "--")
-    plt.xlabel("False Positive Rate")
-    plt.ylabel("True Positive Rate")
-    plt.title(f"{title} (AUC={auc_val:.4f})")
-    plt.grid(True)
-    plt.tight_layout()
-    plt.savefig(path, dpi=160)
-    plt.close()
 
 
 # ----------------------- HCF from IQ (3 features) ----------------------- #
@@ -2355,23 +2342,6 @@ def main():
                 ncd_result["pool_used"] = pool_mode
                 ncd_result["ncd_scaler_used"] = ncd_scaler_used
 
-                try:
-                    import visualize_tsne
-                    import sys
-                    visualize_tsne.generate_comparison_plots(
-                        cfg=cfg,
-                        Z_known=Z_known_for_tune,
-                        Z_pred_rogue=X_ncd_s,
-                        true_tx_ids_pred_rogue=txid_pred_rogue,
-                        sources_pred_rogue=source_pred_rogue,
-                        osr_scores_open=scores_pool[idx_pred_rogue],
-                        out_dir=out_dir,
-                        gcd_vqvae_module=sys.modules[__name__]
-                    )
-                except Exception as e:
-                    import traceback
-                    traceback.print_exc()
-                    print(f"[TSNE] Visualizer failed: {e}")
 
             else:
                 # ---- DBSCAN path ----
@@ -2637,9 +2607,6 @@ def main():
     # ----------------- Save OSR pool artifacts -----------------
     np.save(os.path.join(out_dir, "labels_osr_pool.npy"), y_true_pool)
     np.save(os.path.join(out_dir, f"scores_{method}_pool.npy"), scores_pool)
-
-    if fpr is not None and tpr is not None and auc_val is not None:
-        save_roc_plot(fpr, tpr, float(auc_val), os.path.join(out_dir, f"roc_{method}_pool.png"), f"OSR ROC (POOL) - {method}")
 
     # Save NCD
     if ncd_result is not None:
