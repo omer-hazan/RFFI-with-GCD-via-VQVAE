@@ -1,19 +1,16 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision import datasets
+# from torchvision import datasets
 import numpy as np
 import time
-
 import os
 from datetime import datetime
 
 from torch.utils.data import DataLoader, TensorDataset, random_split
 import matplotlib.pyplot as plt
 import math
-import wandb
-
-from liverpool.closeset.dataset_preparation import LoadDataset, awgn, ChannelIndSpectrogram
+from dataset_preparation import LoadDataset, awgn, ChannelIndSpectrogram
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
@@ -74,7 +71,7 @@ class FeatureExtractor(nn.Module):
         self.resblock4 = ResBlock(64, 64)
         self.avg_pool = nn.AvgPool2d(kernel_size=2)
         self.flatten = nn.Flatten()
-        self.dropout = nn.Dropout(p=0.3)
+        self.dropout = nn.Dropout(p=0.35)
         # The 24000 in fc might need adjusting if your input dims change
         self.fc = nn.Linear(24000, num_embeddings)
 
@@ -132,6 +129,108 @@ class FeatureExtractor18(nn.Module):
         return x
 
 
+class ManyTxNet(nn.Module):
+    """
+    PyTorch version of the Keras network:
+
+    Input: (256, 2) -> reshape to (1, 256, 2)
+    Conv2D / MaxPool2D with 'same' padding approximated in PyTorch.
+    Dense(100) -> Dense(80) -> Dense(ntx_i)
+    """
+
+    def __init__(self, num_classes):
+        super(ManyTxNet, self).__init__()
+
+        # channels_first: (N, C, H, W)
+        self.features = nn.Sequential(
+            # x: (N,1,256,2)
+            nn.Conv2d(1, 8, kernel_size=(3, 2), padding=(1, 1)),  # 'same'
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=(2, 1)),  # (128,2)
+
+            nn.Conv2d(8, 16, kernel_size=(3, 2), padding=(1, 1)),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=(2, 1)),  # (64,2)
+
+            nn.Conv2d(16, 16, kernel_size=(3, 2), padding=(1, 1)),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=(2, 2)),  # (32,1)
+
+            nn.Conv2d(16, 32, kernel_size=(3, 1), padding=(1, 0)),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=(2, 1)),  # (16,1)
+
+            nn.Conv2d(32, 16, kernel_size=(3, 1), padding=(1, 0)),
+            nn.ReLU(inplace=True),
+        )
+
+        # Compute flatten size with a dummy forward
+        with torch.no_grad():
+            dummy = torch.zeros(1, 1, 256, 2)
+            dummy_out = self.features(dummy)
+            flatten_dim = dummy_out.view(1, -1).size(1)
+
+        self.classifier = nn.Sequential(
+            nn.Linear(flatten_dim, 100),
+            nn.ReLU(inplace=True),
+            nn.Linear(100, 80),
+            nn.ReLU(inplace=True),
+            nn.Dropout(p=0.5),
+            nn.Linear(80, num_classes)
+        )
+
+    def forward(self, x):
+        # x: (N,1,256,2)
+        x = self.features(x)
+        x = x.view(x.size(0), -1)
+        x = self.classifier(x)
+        # Note: no softmax here; CrossEntropyLoss expects logits.
+        return x
+
+
+class MambaFeatureExtractor(nn.Module):
+    """
+    Mamba-based feature extractor.
+
+    Input:
+        x: (B, 1, 256, 2)  or  (B, 256, 2)
+
+    Output:
+        features: (B, d_model)
+    """
+    def __init__(self, d_model=64, n_layers=3):
+        super().__init__()
+        self.d_model = d_model
+
+        # Project 2D (I/Q) to d_model
+        self.input_proj = nn.Linear(2, d_model)
+
+        # Stack of Mamba layers (sequence model)
+        self.layers = nn.ModuleList([
+            Mamba(d_model) for _ in range(n_layers)
+        ])
+
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x):
+        # x: (B,1,256,2) -> (B,256,2)
+        if x.dim() == 4:
+            # (B, 1, 256, 2)
+            x = x.squeeze(1)   # -> (B, 256, 2)
+
+        # (B, 256, 2) -> (B, 256, d_model)
+        x = self.input_proj(x)
+
+        # Pass through Mamba layers (each expects (B, L, d_model))
+        for layer in self.layers:
+            x = layer(x)
+
+        x = self.norm(x)
+
+        # Global average pooling over time dimension (L=256)
+        x = x.mean(dim=1)      # (B, d_model)
+
+        return x
 ################################################################################
 #                          Fixed-Rate Vector Quantizer                         #
 ################################################################################
@@ -180,6 +279,137 @@ class FixedRateVectorQuantizer(nn.Module):
         quantized = input_data + (quantized - input_data).detach()
 
         return quantized, commitment_loss, codebook_loss, encoding_indices
+
+
+class FixedRateVectorQuantizer_cosine(nn.Module):
+    def __init__(self, num_embeddings: int, codebook_size: int, commitment_loss_weight=0.1):
+        """
+        Args:
+            num_embeddings (int): Dimension of each embedding vector (z_e).
+            codebook_size (int): Number of vectors in the codebook (p).
+        """
+        super(FixedRateVectorQuantizer_cosine, self).__init__()
+        self.d = num_embeddings            # Dimension of each latent vector
+        self.p = codebook_size            # Number of codebook entries
+        self.commitment_loss_weight = commitment_loss_weight
+
+        # Initialize the codebook
+        self.codebook = nn.Embedding(self.p, self.d)
+        self.codebook.weight.data.uniform_(-1 / self.p, 1 / self.p)
+
+    def forward(self, input_data):
+        """
+        input_data: [B, d]
+        Returns: (quantized, commitment_loss, codebook_loss, encoding_indices)
+        """
+
+        # -------------------------------------------------
+        # 1) COSINE-BASED NEAREST-CODEWORD SELECTION
+        # -------------------------------------------------
+        # Normalize input and codebook only for similarity computation
+        norm_input    = F.normalize(input_data, p=2, dim=1)            # [B, d]
+        norm_codebook = F.normalize(self.codebook.weight, p=2, dim=1) # [p, d]
+
+        # Cosine similarities: (B, d) x (d, p) -> (B, p)
+        similarities = torch.matmul(norm_input, norm_codebook.t())    # [B, p]
+
+        # Pick codeword with MAX cosine similarity
+        encoding_indices = torch.argmax(similarities, dim=1)          # [B]
+        encodings = F.one_hot(encoding_indices, num_classes=self.p).float()  # [B, p]
+
+        # -------------------------------------------------
+        # 2) QUANTIZATION
+        # -------------------------------------------------
+        # Use actual codebook weights (can be normalized if you want everything on unit sphere)
+        quantized = torch.matmul(encodings, self.codebook.weight)     # [B, d]
+
+        # -------------------------------------------------
+        # 3) COSINE-BASED LOSSES
+        #    We want to MAXIMIZE cosine similarity,
+        #    so loss = (1 - cos_sim), then mean over batch.
+        # -------------------------------------------------
+
+        # Codebook loss: encourages input_data to be close (in cosine sense) to quantized
+        # (grad will flow to input_data and/or quantized depending on detach pattern)
+        cos_codebook = F.cosine_similarity(quantized.detach(), input_data, dim=1)  # [B]
+        codebook_loss = (1.0 - cos_codebook).mean()
+
+        # Commitment loss: encourages quantized (codebook vectors) to commit to input_data direction
+        cos_commit = F.cosine_similarity(quantized, input_data.detach(), dim=1)    # [B]
+        commitment_loss = self.commitment_loss_weight * (1.0 - cos_commit).mean()
+
+        # -------------------------------------------------
+        # 4) STRAIGHT-THROUGH ESTIMATOR
+        # -------------------------------------------------
+        quantized = input_data + (quantized - input_data).detach()
+
+        return quantized, commitment_loss, codebook_loss, encoding_indices
+
+
+class FixedRateVectorQuantizer_reg(nn.Module):
+    def __init__(
+        self,
+        num_embeddings: int,
+        codebook_size: int,
+        commitment_loss_weight=0.1,
+        entropy_weight: float = 0.0,      # lambda for per-sample entropy
+        usage_weight: float = 0.0,        # lambda for anti-collapse (batch marginal entropy)
+        eps: float = 1e-8,
+    ):
+        super(FixedRateVectorQuantizer_reg, self).__init__()
+        self.d = num_embeddings
+        self.p = codebook_size
+        self.commitment_loss_weight = commitment_loss_weight
+
+        self.entropy_weight = entropy_weight
+        self.usage_weight = usage_weight
+        self.eps = eps
+
+        self.codebook = nn.Embedding(self.p, self.d)
+        self.codebook.weight.data.uniform_(-1 / self.p, 1 / self.p)
+
+    def forward(self, input_data):
+        """
+        Returns:
+          quantized, commitment_loss, codebook_loss, encoding_indices, reg_loss
+        """
+        # L2 distances: [B, p]
+        distances = (
+            torch.sum(input_data ** 2, dim=1, keepdim=True)
+            + torch.sum(self.codebook.weight ** 2, dim=1)
+            - 2 * torch.matmul(input_data, self.codebook.weight.t())
+        )
+
+        # Hard assignment
+        encoding_indices = torch.argmin(distances, dim=1)  # [B]
+        encodings = F.one_hot(encoding_indices, num_classes=self.p).float()  # [B, p]
+        quantized = torch.matmul(encodings, self.codebook.weight)  # [B, d]
+
+        # VQ losses (as you already had)
+        codebook_loss = F.mse_loss(quantized.detach(), input_data)
+        commitment_loss = self.commitment_loss_weight * F.mse_loss(quantized, input_data.detach())
+
+        # --------- NEW: entropy regularization ----------
+        # soft assignment via inverse distance
+        inv = 1.0 / (distances + self.eps)              # [B, p]
+        probs = inv / (inv.sum(dim=1, keepdim=True) + self.eps)  # [B, p]
+
+        # per-sample entropy: mean_i H(p_i)
+        entropy = -(probs * (probs + self.eps).log()).sum(dim=1).mean()
+
+        # anti-collapse: encourage batch-average usage to be spread
+        # (we want HIGH entropy of mean probs, so we minimize negative entropy)
+        batch_probs = probs.mean(dim=0)  # [p]
+        usage_entropy = -(batch_probs * (batch_probs + self.eps).log()).sum()
+        usage_loss = -usage_entropy
+
+        reg_loss = self.entropy_weight * entropy + self.usage_weight * usage_loss
+        # -----------------------------------------------
+
+        # Straight-through estimator
+        quantized = input_data + (quantized - input_data).detach()
+
+        return quantized, commitment_loss, codebook_loss, encoding_indices, reg_loss
 
 
 ################################################################################
@@ -457,12 +687,48 @@ class VQVAE_s_no_q_hcf(nn.Module):
 
 #         return class_logits, quantization_loss, code_indices
 
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# Assumed to exist in your codebase:
+# - FeatureExtractor
+# - FixedRateVectorQuantizer
+# - FixedRateVectorQuantizer_cosine
+# - FixedRateVectorQuantizer_reg   (your renamed version)
+
+
 class VQVAE_s_hcf(nn.Module):
     """
-    VQVAE_s with HCF. Includes a quantizer and extra feature branch.
+    VQVAE_s with HCF.
+
+    Quantizer options:
+      - is_cosine=False:
+          use_regularization=False  -> FixedRateVectorQuantizer
+          use_regularization=True   -> FixedRateVectorQuantizer_reg
+      - is_cosine=True:
+          use_regularization=False  -> FixedRateVectorQuantizer_cosine
+          use_regularization=True   -> NOT SUPPORTED (no _cosine_reg implemented)
     """
-    def __init__(self, input_shape, num_embeddings, hcf_n, codebook_size, num_classes, commitment_loss_weight=0.1):
+    def __init__(
+        self,
+        input_shape,
+        num_embeddings,
+        hcf_n,
+        codebook_size,
+        num_classes,
+        is_cosine: bool = False,
+        use_regularization: bool = False,
+        commitment_loss_weight: float = 0.1,
+        # only used when use_regularization=True (L2 regularized quantizer)
+        entropy_weight: float = 0.0,
+        usage_weight: float = 0.0,
+        eps: float = 1e-8,
+    ):
         super(VQVAE_s_hcf, self).__init__()
+
+        self.is_cosine = is_cosine
+        self.use_regularization = use_regularization
 
         self.encoder = FeatureExtractor(input_shape, num_embeddings)
 
@@ -476,49 +742,83 @@ class VQVAE_s_hcf(nn.Module):
         )
 
         self.classifier = nn.Sequential(
-            nn.Linear(num_embeddings, num_embeddings//2),
+            nn.Linear(num_embeddings, num_embeddings // 2),
             nn.ReLU(),
-            nn.Linear(num_embeddings//2, num_embeddings//4),
+            nn.Linear(num_embeddings // 2, num_embeddings // 4),
             nn.ReLU(),
-            nn.Linear(num_embeddings//4, num_classes)
+            nn.Linear(num_embeddings // 4, num_classes)
         )
 
-        self.quantizer = FixedRateVectorQuantizer(
-            num_embeddings=num_embeddings,
-            codebook_size=codebook_size,
-            commitment_loss_weight=commitment_loss_weight
-        )
+        # ------------------- Quantizer selection -------------------
+        if self.is_cosine:
+            if self.use_regularization:
+                raise ValueError(
+                    "use_regularization=True is not supported when is_cosine=True "
+                    "because FixedRateVectorQuantizer_cosine_reg does not exist."
+                )
+            self.quantizer = FixedRateVectorQuantizer_cosine(
+                num_embeddings=num_embeddings,
+                codebook_size=codebook_size,
+                commitment_loss_weight=commitment_loss_weight,
+            )
+        else:
+            if self.use_regularization:
+                self.quantizer = FixedRateVectorQuantizer_reg(
+                    num_embeddings=num_embeddings,
+                    codebook_size=codebook_size,
+                    commitment_loss_weight=commitment_loss_weight,
+                    entropy_weight=entropy_weight,
+                    usage_weight=usage_weight,
+                    eps=eps,
+                )
+            else:
+                self.quantizer = FixedRateVectorQuantizer(
+                    num_embeddings=num_embeddings,
+                    codebook_size=codebook_size,
+                    commitment_loss_weight=commitment_loss_weight,
+                )
+        # ----------------------------------------------------------
 
     def get_accuracy(self, gt, preds):
         pred_vals = torch.argmax(preds, dim=1)
-        batch_correct = (pred_vals == gt).sum().item()
-        return batch_correct
+        return (pred_vals == gt).sum().item()
 
     def forward(self, inputs, extra_features, return_latents=False):
-        """
-        If return_latents = True, we return an additional item (z_q) 
-        for silhouette or other analyses.
-        """
         # Encode + HCF
-        z_e = self.encoder(inputs)                   # shape: [B, num_embeddings]
-        extra_out = self.extra_fc(extra_features)    # shape: [B, hcf_n]
-        combined = torch.cat([z_e, extra_out], dim=1)# shape: [B, num_embeddings + hcf_n]
-        combined = self.concat_fc(combined)          # shape: [B, num_embeddings]
-        combined = F.normalize(combined, p=2, dim=1)
+        z_e = self.encoder(inputs)                    # [B, num_embeddings]
+        extra_out = self.extra_fc(extra_features)     # [B, hcf_n]
+        combined = torch.cat([z_e, extra_out], dim=1) # [B, num_embeddings+hcf_n]
+        combined = self.concat_fc(combined)           # [B, num_embeddings]
+        # combined = F.normalize(combined, p=2, dim=1)
 
         # Quantize
-        z_q, commit_loss, codebook_loss, code_indices = self.quantizer(combined)
+        q_out = self.quantizer(combined)
+
+        # Handle both quantizer output formats:
+        # - non-reg: (z_q, commit_loss, codebook_loss, code_indices)
+        # - reg:     (z_q, commit_loss, codebook_loss, code_indices, reg_loss)
+        if len(q_out) == 4:
+            z_q, commit_loss, codebook_loss, code_indices = q_out
+            reg_loss = None
+        elif len(q_out) == 5:
+            z_q, commit_loss, codebook_loss, code_indices, reg_loss = q_out
+        else:
+            raise RuntimeError(f"Unexpected quantizer output length: {len(q_out)}")
 
         # Classify
         class_logits = self.classifier(z_q)
 
-        # Combine losses
+        # Loss
         quantization_loss = commit_loss + codebook_loss
+        if reg_loss is not None:
+            quantization_loss = quantization_loss + reg_loss
 
         if return_latents:
+            # keep the same training-loop convention you already use (you called it z_e there)
             return class_logits, quantization_loss, code_indices, combined
         else:
             return class_logits, quantization_loss, code_indices
+
 
 class VQVAE_no_q_hcf(nn.Module):
     """

@@ -2,7 +2,8 @@ import numpy as np
 import os
 import matplotlib.pyplot as plt
 
-from liverpool.closeset.dataset_preparation import LoadDataset, awgn
+# Vendored into main_code/ for this release.
+from dataset_preparation import LoadDataset, awgn
 
 
 # Load your dataset (assuming data is already available as NumPy arrays)

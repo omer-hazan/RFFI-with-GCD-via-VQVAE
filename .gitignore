@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+
+# Run outputs (gcd_vqvae.py writes per-experiment dirs here)
+osr_outputs_wisig/
+outputs/
+
+# Datasets are downloaded, not vendored (see README)
+data/
+
+# Released checkpoints ARE tracked -- see README.md (Weights). Ignore everything else
+# that looks like a checkpoint so stray experiment artifacts cannot creep in.
+*.pt
+*.pth
+*.npy
+*.h5
+!weights/**
+
+# full_benchmark.py results (RFFI_BENCH_RESULTS default)
+benchmark_results/
